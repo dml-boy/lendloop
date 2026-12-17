@@ -1,0 +1,193 @@
+{
+  "name": "LendLoop - 01 Borrow Request Notification",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lendloop/borrow-request",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "node-webhook-trigger",
+      "name": "Borrow Request Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 300],
+      "webhookId": "lendloop-borrow-request"
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst secret = $env.LENDLOOP_WEBHOOK_SECRET || '';\nconst headers = $input.first().json.headers || {};\nconst bodyObj = $input.first().json.body || {};\nconst ts = String(headers['x-lendloop-timestamp'] || '');\nconst sig = String(headers['x-lendloop-signature'] || '');\nconst idempotencyKey = String(headers['x-idempotency-key'] || `01-borrow-notification:${bodyObj.requestId || 'unknown'}`);\n\nif (!secret || !ts || !sig) {\n  return [{ json: { valid: false, reason: 'Missing HMAC headers or secret' } }];\n}\n\nconst ageSec = Math.abs(Math.floor(Date.now() / 1000) - Number(ts));\nif (!Number.isFinite(ageSec) || ageSec > 300) {\n  return [{ json: { valid: false, reason: 'Timestamp outside 5m replay window' } }];\n}\n\nconst raw = JSON.stringify(bodyObj);\nconst expected = 'sha256=' + crypto.createHmac('sha256', secret).update(`${ts}.${raw}`).digest('hex');\nconst valid = expected.length === sig.length && crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(sig));\n\nconst cbPayload = JSON.stringify({\n  workflowName: '01-borrow-request-notification',\n  requestId: bodyObj.requestId,\n  eventType: 'notification_sent'\n});\nconst cbTs = String(Math.floor(Date.now() / 1000));\nconst cbSig = 'sha256=' + crypto.createHmac('sha256', secret).update(`${cbTs}.${cbPayload}`).digest('hex');\n\nreturn [{\n  json: {\n    valid,\n    requestId: bodyObj.requestId,\n    toolTitle: bodyObj.toolTitle,\n    pickupZone: bodyObj.pickupZone,\n    dueDate: bodyObj.dueDate,\n    idempotencyKey,\n    cbPayload,\n    cbTs,\n    cbSig\n  }\n}];"
+      },
+      "id": "node-verify-hmac",
+      "name": "Verify HMAC Signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [470, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.valid }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "node-if-valid",
+      "name": "HMAC Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [710, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"error\": \"Unauthorized webhook signature\" }",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "node-reject-401",
+      "name": "Reject 401 Unauthorized",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [940, 470]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.LENDLOOP_API_BASE_URL || 'http://host.docker.internal:3000') + '/api/webhooks/n8n' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "X-LendLoop-Timestamp",
+              "value": "={{ $json.cbTs }}"
+            },
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "={{ $json.cbSig }}"
+            },
+            {
+              "name": "X-Idempotency-Key",
+              "value": "={{ $json.idempotencyKey }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json.cbPayload }}",
+        "options": {}
+      },
+      "id": "node-idempotent-callback",
+      "name": "Idempotent Write-Back to LendLoop",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [960, 220],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"ok\": true, \"requestId\": $json.requestId, \"status\": \"notified\" }",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "node-respond-200",
+      "name": "Respond 200 Accepted",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1220, 180]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"error\": \"Callback write-back failed after retries\", \"requestId\": $json.requestId }",
+        "options": {
+          "responseCode": 502
+        }
+      },
+      "id": "node-error-fallback",
+      "name": "Log Write-Back Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1220, 340]
+    }
+  ],
+  "connections": {
+    "Borrow Request Webhook": {
+      "main": [
+        [
+          {
+            "node": "Verify HMAC Signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify HMAC Signature": {
+      "main": [
+        [
+          {
+            "node": "HMAC Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HMAC Valid?": {
+      "main": [
+        [
+          {
+            "node": "Idempotent Write-Back to LendLoop",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reject 401 Unauthorized",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Idempotent Write-Back to LendLoop": {
+      "main": [
+        [
+          {
+            "node": "Respond 200 Accepted",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Write-Back Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": ["lendloop", "security", "hmac"]
+}
